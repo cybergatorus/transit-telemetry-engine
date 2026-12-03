@@ -161,19 +161,252 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`[Health Server] 24/7 Cloud Health Check listening on 0.0.0.0:${PORT}`);
 });
 
+function extractInitialRidesFromHtml(html) {
+  if (!html || typeof html !== 'string') return null;
+  const candidates = [html];
+  if (html.includes('\\"initialRides\\":[')) {
+    candidates.push(html.replace(/\\"/g, '"'));
+  }
+  for (const text of candidates) {
+    const marker = '"initialRides":[';
+    const pos = text.indexOf(marker);
+    if (pos === -1) continue;
+    const start = pos + '"initialRides":'.length;
+    let depth = 0;
+    let inString = false;
+    let escape = false;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '[') depth++;
+      else if (ch === ']') {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end > start) {
+      try {
+        const parsed = JSON.parse(text.slice(start, end));
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+async function fetchSsrSnapshot() {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch('https://paktrainlive.com/trains', {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Cache-Control': 'no-cache'
+      }
+    });
+    if (!res.ok) return { error: `HTTP_${res.status}` };
+    const html = await res.text();
+    const rides = extractInitialRidesFromHtml(html);
+    if (!rides || rides.length === 0) return { error: 'No initialRides found in SSR HTML' };
+    return { success: true, data: rides };
+  } catch (err) {
+    return { error: err.message };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function normalizeAndPushTelemetry(rawList, sourceLabel) {
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
+  const normalized = rawList.map(train => {
+    let speed = train.speed;
+    const curLat = Number(train.currentLat);
+    const curLon = Number(train.currentLon);
+    const key = String(train.id || (train.trainNumber + '_' + (train.departureTime || '')));
+
+    if (speed != null && !isNaN(Number(speed)) && Number(speed) > 0) {
+      speed = Number(speed);
+    } else {
+      const prev = previousPositions.get(key);
+      if (prev && curLat && curLon && prev.lat && prev.lon) {
+        const distKm = haversine(prev.lat, prev.lon, curLat, curLon);
+        const elapsedHours = (nowMs - prev.time) / (1000 * 3600);
+        if (elapsedHours > 0 && distKm > 0.03) {
+          const v = Math.round(distKm / elapsedHours);
+          if (v > 0 && v <= 130) speed = v;
+          else speed = 0;
+        } else {
+          speed = 0;
+        }
+      } else {
+        speed = 0;
+      }
+    }
+
+    if (curLat && curLon) {
+      previousPositions.set(key, { lat: curLat, lon: curLon, time: nowMs, speed: Number(speed) || 0 });
+    }
+
+    return {
+      ...train,
+      speed: Number(speed) || 0,
+      extractedAt: nowIso,
+      source: sourceLabel,
+      lastUpdateTime: train.lastUpdateTime || nowIso
+    };
+  });
+
+  if (normalized.length === 0) return;
+
+  const movingCount = normalized.filter(t => (Number(t.speed) || 0) > 0).length;
+  const activeCount = normalized.filter(t => t.isActive !== false).length;
+  const atStationCount = Math.max(0, activeCount - movingCount);
+
+  const payload = {
+    success: true,
+    provider: 'cloud_relay',
+    updatedAt: nowIso,
+    totalLive: normalized.length,
+    activeTrains: activeCount,
+    movingTrains: movingCount,
+    atStationTrains: atStationCount,
+    sevenDayDelays: cached7DayDelays,
+    data: normalized
+  };
+
+  let pushStatus = 'Skipped (No destination configured)';
+  if (PUSH_ENDPOINT) {
+    const pushRes = await fetch(PUSH_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sync-Token': SYNC_TOKEN
+      },
+      body: JSON.stringify(payload)
+    });
+    pushStatus = `PUSHED ${pushRes.status}`;
+  }
+
+  syncStats.totalSyncs++;
+  syncStats.lastSyncTime = nowIso;
+  syncStats.totalLive = normalized.length;
+  syncStats.moving = movingCount;
+  syncStats.atStation = atStationCount;
+  syncStats.status = 'transmitting_live';
+
+  console.log(`[Cloud #${syncStats.totalSyncs} | ${sourceLabel}] ${nowIso} | ${normalized.length} units (${movingCount} active, ${atStationCount} idle) => ${pushStatus}`);
+}
+
+async function fetchStreamFromBrowserPage(page) {
+  return page.evaluate(async () => {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 14000);
+
+      const res = await fetch('/api/stream', {
+        signal: controller.signal,
+        headers: {
+          'Accept': 'text/event-stream, */*',
+          'Cache-Control': 'no-cache'
+        }
+      });
+
+      if (!res.ok) {
+        clearTimeout(timeout);
+        return { error: 'HTTP_' + res.status };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const t0 = Date.now();
+
+      while (Date.now() - t0 < 12000) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        if (buffer.includes('event: rides:snapshot')) {
+          const m = buffer.match(/event: rides:snapshot\ndata: (.*)\n/);
+          if (m) {
+            clearTimeout(timeout);
+            try { await reader.cancel(); } catch {}
+            return { success: true, data: JSON.parse(m[1].trim()) };
+          }
+        }
+      }
+
+      clearTimeout(timeout);
+      try { await reader.cancel(); } catch {}
+      return { error: 'No snapshot event found' };
+    } catch (err) {
+      return { error: err.message };
+    }
+  });
+}
+
 async function mainLoop() {
   console.log('='.repeat(70));
-  console.log(' [Cloud 24/7 Engine] Transit Telemetry Live Streamer');
+  console.log(' [Cloud 24/7 Engine] Transit Telemetry Live Streamer (HTTP SSR + Browser Fallback)');
   console.log(` Mode: ${DURATION_SECONDS === 0 ? 'CONTINUOUS 24/7 (Non-stop)' : DURATION_SECONDS + 's bounded'}`);
   console.log(` Poll Interval: ${POLL_INTERVAL_MS / 1000}s | HTTP Port: ${PORT}`);
   console.log('='.repeat(70));
 
   const processStartTime = Date.now();
+  let consecutiveHttpFailures = 0;
+
+  // Kick off 7-day average delay sync immediately on boot
+  sync7DayDelays().catch(e => console.error('[7-Day Boot Error]:', e.message));
 
   while (true) {
+    if (DURATION_SECONDS > 0 && (Date.now() - processStartTime) / 1000 >= DURATION_SECONDS) {
+      console.log(`[Cloud] Reached bounded duration limit (${DURATION_SECONDS}s). Exiting cleanly.`);
+      process.exit(0);
+    }
+
+    // Fast primary path: pure HTTP SSR fetch (zero browser/Chromium overhead)
+    try {
+      const ssrResult = await fetchSsrSnapshot();
+      if (ssrResult && ssrResult.success && Array.isArray(ssrResult.data) && ssrResult.data.length > 0) {
+        consecutiveHttpFailures = 0;
+        await normalizeAndPushTelemetry(ssrResult.data, 'cloud_ssr_http');
+        if (RUN_ONCE) process.exit(0);
+        if (Date.now() - last7DaySyncTime > 30 * 60 * 1000) {
+          sync7DayDelays().catch(e => console.error('[7-Day Background Error]:', e.message));
+        }
+        await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
+        continue;
+      }
+      consecutiveHttpFailures++;
+      console.warn(`[Cloud SSR Notice] HTTP SSR fetch notice (${consecutiveHttpFailures}/3):`, ssrResult?.error || 'empty');
+    } catch (ssrErr) {
+      consecutiveHttpFailures++;
+      console.warn(`[Cloud SSR Error] (${consecutiveHttpFailures}/3):`, ssrErr.message);
+    }
+
+    if (consecutiveHttpFailures < 3) {
+      if (RUN_ONCE) process.exit(1);
+      await new Promise(r => setTimeout(r, 4000));
+      continue;
+    }
+
+    // Secondary fallback only if HTTP SSR fails 3 times consecutively: short-lived headless Chromium session
     let browser = null;
     try {
-      console.log('[Browser] Launching Headless Chromium with genuine fingerprint...');
+      console.log('[Browser Fallback] HTTP SSR failed 3x; launching Headless Chromium...');
       const launchOptions = {
         headless: true,
         args: [
@@ -189,7 +422,7 @@ async function mainLoop() {
         browser = await chromium.launch(launchOptions);
       } catch (launchErr) {
         if (launchErr.message && launchErr.message.includes("Executable doesn't exist") && process.platform === 'win32') {
-          console.log('[Browser] Bundled chromium not found on Windows, trying system channel "chrome"...');
+          console.log('[Browser Fallback] Bundled chromium not found on Windows, trying system channel "chrome"...');
           launchOptions.channel = 'chrome';
           browser = await chromium.launch(launchOptions);
         } else {
@@ -203,167 +436,38 @@ async function mainLoop() {
       });
 
       const page = await context.newPage();
-      console.log('[Browser] Connecting to upstream transit provider...');
       await page.goto('https://paktrainlive.com/', { waitUntil: 'domcontentloaded', timeout: 50000 });
-      console.log('[Browser] Waiting 5s for clearance...');
       await page.waitForTimeout(5000);
 
       const sessionStartTime = Date.now();
       let consecutiveFailures = 0;
 
       while (true) {
-        if (DURATION_SECONDS > 0) {
-          const elapsed = (Date.now() - processStartTime) / 1000;
-          if (elapsed >= DURATION_SECONDS) {
-            console.log(`[Cloud] Reached bounded duration limit (${DURATION_SECONDS}s). Exiting cleanly.`);
-            if (browser) await browser.close().catch(() => {});
-            process.exit(0);
-          }
+        if (DURATION_SECONDS > 0 && (Date.now() - processStartTime) / 1000 >= DURATION_SECONDS) {
+          console.log(`[Cloud] Reached bounded duration limit (${DURATION_SECONDS}s). Exiting cleanly.`);
+          if (browser) await browser.close().catch(() => {});
+          process.exit(0);
         }
 
-        // Proactive session rotation every 45 minutes to keep browser fresh and prevent memory/socket staleness
-        if (Date.now() - sessionStartTime > 45 * 60 * 1000) {
-          console.log('[Cloud Watchdog] 45 minutes elapsed. Proactively rotating browser session to maintain peak freshness...');
-          throw new Error('Proactive session rotation');
+        // Periodically return to lightweight HTTP SSR mode (every 10 minutes)
+        if (Date.now() - sessionStartTime > 10 * 60 * 1000) {
+          console.log('[Cloud] Closing fallback browser to retry lightweight HTTP SSR mode...');
+          consecutiveHttpFailures = 0;
+          break;
         }
 
         try {
-          const streamResult = await page.evaluate(async () => {
-            try {
-              const controller = new AbortController();
-              const timeout = setTimeout(() => controller.abort(), 14000);
-
-              const res = await fetch('/api/stream', {
-                signal: controller.signal,
-                headers: {
-                  'Accept': 'text/event-stream, */*',
-                  'Cache-Control': 'no-cache'
-                }
-              });
-
-              if (!res.ok) {
-                clearTimeout(timeout);
-                return { error: 'HTTP_' + res.status };
-              }
-
-              const reader = res.body.getReader();
-              const decoder = new TextDecoder();
-              let buffer = '';
-              const t0 = Date.now();
-
-              while (Date.now() - t0 < 12000) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-                if (buffer.includes('event: rides:snapshot')) {
-                  const m = buffer.match(/event: rides:snapshot\ndata: (.*)\n/);
-                  if (m) {
-                    clearTimeout(timeout);
-                    try { await reader.cancel(); } catch {}
-                    return { success: true, data: JSON.parse(m[1].trim()) };
-                  }
-                }
-              }
-
-              clearTimeout(timeout);
-              try { await reader.cancel(); } catch {}
-              return { error: 'No snapshot event found' };
-            } catch (err) {
-              return { error: err.message };
-            }
-          });
-
+          const streamResult = await fetchStreamFromBrowserPage(page);
           if (streamResult && streamResult.success && Array.isArray(streamResult.data) && streamResult.data.length > 0) {
             consecutiveFailures = 0;
-            const rawList = streamResult.data;
-            const nowIso = new Date().toISOString();
-            const nowMs = Date.now();
-
-            const normalized = rawList.map(train => {
-              let speed = train.speed;
-              const curLat = Number(train.currentLat);
-              const curLon = Number(train.currentLon);
-              const key = String(train.id || (train.trainNumber + '_' + (train.departureTime || '')));
-
-              if (speed != null && !isNaN(Number(speed)) && Number(speed) > 0) {
-                speed = Number(speed);
-              } else {
-                const prev = previousPositions.get(key);
-                if (prev && curLat && curLon && prev.lat && prev.lon) {
-                  const distKm = haversine(prev.lat, prev.lon, curLat, curLon);
-                  const elapsedHours = (nowMs - prev.time) / (1000 * 3600);
-                  if (elapsedHours > 0 && distKm > 0.03) {
-                    const v = Math.round(distKm / elapsedHours);
-                    if (v > 0 && v <= 130) speed = v;
-                  } else {
-                    speed = 0;
-                  }
-                } else {
-                  speed = 0;
-                }
-              }
-
-              if (curLat && curLon) {
-                previousPositions.set(key, { lat: curLat, lon: curLon, time: nowMs, speed: Number(speed) || 0 });
-              }
-
-              return {
-                ...train,
-                speed: Number(speed) || 0,
-                extractedAt: nowIso,
-                source: 'cloud_relay_stream',
-                lastUpdateTime: train.lastUpdateTime || nowIso
-              };
-            });
-
-            if (normalized.length > 0) {
-              const movingCount = normalized.filter(t => (Number(t.speed) || 0) > 0).length;
-              const activeCount = normalized.filter(t => t.isActive !== false).length;
-              const atStationCount = Math.max(0, activeCount - movingCount);
-
-              const payload = {
-                success: true,
-                provider: 'cloud_relay',
-                updatedAt: nowIso,
-                totalLive: normalized.length,
-                activeTrains: activeCount,
-                movingTrains: movingCount,
-                atStationTrains: atStationCount,
-                sevenDayDelays: cached7DayDelays,
-                data: normalized
-              };
-
-              let pushStatus = 'Skipped (No destination configured)';
-              if (PUSH_ENDPOINT) {
-                const pushRes = await fetch(PUSH_ENDPOINT, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'X-Sync-Token': SYNC_TOKEN
-                  },
-                  body: JSON.stringify(payload)
-                });
-                pushStatus = `PUSHED ${pushRes.status}`;
-              }
-
-              syncStats.totalSyncs++;
-              syncStats.lastSyncTime = nowIso;
-              syncStats.totalLive = normalized.length;
-              syncStats.moving = movingCount;
-              syncStats.atStation = atStationCount;
-              syncStats.status = 'transmitting_live';
-
-              console.log(`[Cloud #${syncStats.totalSyncs}] ${nowIso} | ${normalized.length} units (${movingCount} active, ${atStationCount} idle) => ${pushStatus}`);
-            }
+            await normalizeAndPushTelemetry(streamResult.data, 'cloud_relay_stream');
           } else {
             consecutiveFailures++;
-            console.warn(`[Cloud Notice] Snapshot extraction notice (${consecutiveFailures} consecutive):`, streamResult?.error || 'empty');
+            console.warn(`[Cloud Notice] Browser snapshot notice (${consecutiveFailures} consecutive):`, streamResult?.error || 'empty');
             if (consecutiveFailures >= 3) {
-              console.warn('[Cloud Watchdog] 3 consecutive empty cycles. Reloading page...');
               try { await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }); await page.waitForTimeout(5000); } catch {}
             }
             if (consecutiveFailures >= 5) {
-              console.warn('[Cloud Watchdog] 5 consecutive failures. Forcing clean browser relaunch...');
               throw new Error('Watchdog triggered: SSE stream stalled');
             }
           }
@@ -376,7 +480,6 @@ async function mainLoop() {
           process.exit(0);
         }
 
-        // Periodic 7-Day Average Delay Synchronization (runs on startup & every 30 mins)
         if (Date.now() - last7DaySyncTime > 30 * 60 * 1000) {
           sync7DayDelays().catch(e => console.error('[7-Day Background Error]:', e.message));
         }
@@ -386,6 +489,7 @@ async function mainLoop() {
     } catch (browserErr) {
       console.error('[Cloud Worker Session Error]:', browserErr.message);
       syncStats.status = 'reconnecting';
+      consecutiveHttpFailures = 0;
     } finally {
       if (browser) {
         try { await browser.close(); } catch {}
