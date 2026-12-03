@@ -130,8 +130,13 @@ function haversine(lat1, lon1, lat2, lon2) {
 
 let syncStats = {
   status: 'initializing',
+  mode: 'booting',
   totalSyncs: 0,
   lastSyncTime: null,
+  lastAttemptTime: null,
+  lastSsrStatus: null,
+  lastPushStatus: null,
+  lastError: null,
   totalLive: 0,
   moving: 0,
   atStation: 0,
@@ -290,16 +295,28 @@ async function normalizeAndPushTelemetry(rawList, sourceLabel) {
 
   let pushStatus = 'Skipped (No destination configured)';
   if (PUSH_ENDPOINT) {
-    const pushRes = await fetch(PUSH_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Sync-Token': SYNC_TOKEN
-      },
-      body: JSON.stringify(payload)
-    });
-    pushStatus = `PUSHED ${pushRes.status}`;
+    const pushController = new AbortController();
+    const pushTimer = setTimeout(() => pushController.abort(), 12000);
+    try {
+      const pushRes = await fetch(PUSH_ENDPOINT, {
+        method: 'POST',
+        signal: pushController.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sync-Token': SYNC_TOKEN
+        },
+        body: JSON.stringify(payload)
+      });
+      const pushBody = await pushRes.text().catch(() => '');
+      pushStatus = `PUSHED ${pushRes.status} (${pushBody.slice(0, 80)})`;
+      if (!pushRes.ok) {
+        syncStats.lastError = `Push HTTP ${pushRes.status}: ${pushBody.slice(0, 120)}`;
+      }
+    } finally {
+      clearTimeout(pushTimer);
+    }
   }
+  syncStats.lastPushStatus = pushStatus;
 
   syncStats.totalSyncs++;
   syncStats.lastSyncTime = nowIso;
@@ -378,10 +395,14 @@ async function mainLoop() {
     }
 
     // Fast primary path: pure HTTP SSR fetch (zero browser/Chromium overhead)
+    syncStats.mode = 'http_ssr';
+    syncStats.lastAttemptTime = new Date().toISOString();
     try {
       const ssrResult = await fetchSsrSnapshot();
       if (ssrResult && ssrResult.success && Array.isArray(ssrResult.data) && ssrResult.data.length > 0) {
         consecutiveHttpFailures = 0;
+        syncStats.lastSsrStatus = `OK (${ssrResult.data.length} units)`;
+        syncStats.lastError = null;
         await normalizeAndPushTelemetry(ssrResult.data, 'cloud_ssr_http');
         if (RUN_ONCE) process.exit(0);
         if (Date.now() - last7DaySyncTime > 30 * 60 * 1000) {
@@ -391,19 +412,26 @@ async function mainLoop() {
         continue;
       }
       consecutiveHttpFailures++;
-      console.warn(`[Cloud SSR Notice] HTTP SSR fetch notice (${consecutiveHttpFailures}/3):`, ssrResult?.error || 'empty');
+      syncStats.lastSsrStatus = ssrResult?.error || 'empty';
+      syncStats.lastError = `SSR (${consecutiveHttpFailures}/3): ${syncStats.lastSsrStatus}`;
+      console.warn(`[Cloud SSR Notice] HTTP SSR fetch notice (${consecutiveHttpFailures}/3):`, syncStats.lastSsrStatus);
     } catch (ssrErr) {
       consecutiveHttpFailures++;
+      syncStats.lastSsrStatus = `EXCEPTION: ${ssrErr.message}`;
+      syncStats.lastError = `SSR/Push (${consecutiveHttpFailures}/3): ${ssrErr.message}`;
       console.warn(`[Cloud SSR Error] (${consecutiveHttpFailures}/3):`, ssrErr.message);
     }
 
     if (consecutiveHttpFailures < 3) {
+      syncStats.status = 'retrying_ssr';
       if (RUN_ONCE) process.exit(1);
       await new Promise(r => setTimeout(r, 4000));
       continue;
     }
 
     // Secondary fallback only if HTTP SSR fails 3 times consecutively: short-lived headless Chromium session
+    syncStats.mode = 'browser_fallback';
+    syncStats.status = 'launching_browser';
     let browser = null;
     try {
       console.log('[Browser Fallback] HTTP SSR failed 3x; launching Headless Chromium...');
